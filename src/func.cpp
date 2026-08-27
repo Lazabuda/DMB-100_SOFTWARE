@@ -10,6 +10,8 @@ extern double current_weight_disp;
 extern double coefficient;
 extern char barcode_data[BARCODE_DATA_SIZE];
 
+extern EventGroupHandle_t scales_flags;
+
 extern U8G2_ST7565_ERC12864_1_4W_SW_SPI u8g2;
 //SD class
 File myFile;
@@ -76,7 +78,7 @@ void write_log_header(fs::FS &fs, const char * path)
 //*-----------------APPEND DATA TO LOG FILE---------------------*//
 //*-------------------------------------------------------------*//
 
-void appendFile(fs::FS &fs, const char * path)
+bool appendFile(fs::FS &fs, const char * path)
 {
   Serial.printf("Appending to file: %s\n", path);
   Serial.println();
@@ -84,7 +86,7 @@ void appendFile(fs::FS &fs, const char * path)
   if(!myFile)
   {
     Serial.println("Failed to open file for appending");
-    return;
+    return false;
   }
   myFile.print(date_time);
   myFile.print(",");
@@ -100,7 +102,9 @@ void appendFile(fs::FS &fs, const char * path)
   myFile.print(",");
   myFile.print(reading2);
   myFile.println();
+  bool ok = (myFile.getWriteError() == 0); // detect write errors (e.g. card pulled mid-write)
   myFile.close();
+  return ok;
 }
 
 
@@ -112,30 +116,52 @@ void appendFile(fs::FS &fs, const char * path)
 
 void append_data_to_log()
 {
-  
+  bool saved = false;
+
+  // Confirm the card is mounted AND the append actually succeeded before
+  // telling the operator the data is saved. In marine conditions the card can
+  // drop out from vibration/condensation, so a false "saved" message would lose
+  // data silently.
   if(!SD.begin())
   {
     Serial.println("Card Mount Failed");
+    xEventGroupSetBits(scales_flags, SD_CARD_ERROR);
   }
   else
   {
-    u8g2. firstPage ( ) ;
-    do
+    saved = appendFile(SD, "/log.csv");
+    if (saved)
     {
-      u8g2.setFont(u8g2_font_t0_16b_tf);
+      xEventGroupClearBits(scales_flags, SD_CARD_ERROR);
+      readFile(SD, "/log.csv");
+    }
+    else
+    {
+      xEventGroupSetBits(scales_flags, SD_CARD_ERROR);
+    }
+  }
+
+  u8g2. firstPage ( ) ;
+  do
+  {
+    u8g2.setFont(u8g2_font_t0_16b_tf);
+    if (saved)
+    {
       u8g2.setCursor(15, 15);
       u8g2.print("DATA HAS");
       u8g2.setCursor(15, 40);
       u8g2.print("BEEN SAVED :)");
-      vTaskDelay(100 / portTICK_PERIOD_MS);
     }
-    while ( u8g2.nextPage() );
+    else
+    {
+      u8g2.setCursor(15, 15);
+      u8g2.print("SAVE FAILED");
+      u8g2.setCursor(15, 40);
+      u8g2.print("CHECK SD :(");
+    }
+    vTaskDelay(100 / portTICK_PERIOD_MS);
   }
-
-  
-  //writeFile(SD, "/log.csv", "Hello ");
-  appendFile(SD, "/log.csv");
-  readFile(SD, "/log.csv");
+  while ( u8g2.nextPage() );
 }
 
 //*-------------------------------------------------------------*//
@@ -218,8 +244,19 @@ void start_page()
 
 void second_page()
 {
+  // Bound the wait so a faulted or disconnected load cell cannot stall this
+  // task forever. ~30 s at 200 ms/iteration. On timeout, flag the error and
+  // return so the flag-based task coordination can proceed / show the fault.
+  const uint32_t MAX_ITERATIONS = 150;
+  uint32_t iterations = 0;
+
   while (reading1 < 35000 && reading2 < 35000)
   {
+    if (++iterations > MAX_ITERATIONS)
+    {
+      xEventGroupSetBits(scales_flags, READING1_OOR_ERROR);
+      return;
+    }
     u8g2. firstPage ( ) ;
     do
     {
@@ -241,7 +278,7 @@ void second_page()
       u8g2.setFont(u8g2_font_fivepx_tr);
       u8g2.setCursor(0, 64);
       u8g2.print("CALIBRATE");
-      vTaskDelay(200);
+      vTaskDelay(200 / portTICK_PERIOD_MS);
     }
     while ( u8g2.nextPage() );
   }
@@ -254,5 +291,7 @@ void second_page()
 
 int cmpfunc (const void * a, const void * b) 
 {
-   return ( *(double*)a - *(double*)b );
+   double da = *(const double*)a;
+   double db = *(const double*)b;
+   return (da > db) - (da < db); // avoids truncating sub-1.0 differences to 0
 }

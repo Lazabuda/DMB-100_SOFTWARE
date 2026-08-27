@@ -24,7 +24,7 @@ SemaphoreHandle_t btnSemaphore;
 volatile SemaphoreHandle_t mutex_wait;
 
 // Events (FLAGS)
-static EventGroupHandle_t scales_flags;
+EventGroupHandle_t scales_flags; // external linkage: also referenced from func.cpp
 
 
 
@@ -197,12 +197,21 @@ void show_display(void *pvParameters) // create display menu task
   u8g2. begin ( ) ;
   u8g2. setContrast  (10) ;
   u8g2. enableUTF8Print ( ) ;
-  if(!SD.begin())
+  // Guard SD init + header write with mutex_wait: getweight() shares the SPI
+  // bus (HX711) and may already be running, so serialize this startup access.
+  if (xSemaphoreTake(mutex_wait, portMAX_DELAY) == pdTRUE)
   {
-    Serial.println("Card Mount Failed");
-    xEventGroupSetBits(scales_flags, SD_CARD_ERROR );
+    if(!SD.begin())
+    {
+      Serial.println("Card Mount Failed");
+      xEventGroupSetBits(scales_flags, SD_CARD_ERROR );
+    }
+    else
+    {
+      write_log_header(SD, "/log.csv");
+    }
   }
-  write_log_header(SD, "/log.csv");
+  xSemaphoreGive(mutex_wait);
   int i = 0;
   while (true)
   {
@@ -220,7 +229,7 @@ void show_display(void *pvParameters) // create display menu task
         while (left_down_button != 1) // While "CALIBRATE" buttun is not pressed, the cycle will be indefinite
         {
           second_page();
-          vTaskDelay(50);
+          vTaskDelay(50 / portTICK_PERIOD_MS);
         }
         
         
@@ -355,14 +364,14 @@ void show_display(void *pvParameters) // create display menu task
             {
               xEventGroupSetBits(scales_flags, SERVICE_MODE );
               Serial.println("service_mode = true");
-              vTaskDelay(200);
+              vTaskDelay(200 / portTICK_PERIOD_MS);
               break;
             }
             if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) == SERVICE_MODE)
             {
               xEventGroupClearBits(scales_flags, SERVICE_MODE );
               Serial.println("service_mode = false");
-              vTaskDelay(200);
+              vTaskDelay(200 / portTICK_PERIOD_MS);
               break;
             }
           }
@@ -397,7 +406,7 @@ void show_display(void *pvParameters) // create display menu task
           Serial.println(coefficient, 4);
 #endif
           xEventGroupClearBits(scales_flags, BARDODE_DATA_FLAG);
-          vTaskDelay(20);
+          vTaskDelay(20 / portTICK_PERIOD_MS);
         }
         xSemaphoreGive(mutex_wait);
       }
@@ -540,7 +549,7 @@ void get_final_weight(void *pvParameters)
       }
     }
     else
-      vTaskDelay(5000);
+      vTaskDelay(5000 / portTICK_PERIOD_MS);
   }
 }
 
@@ -585,7 +594,7 @@ void show_current_weight(void *pvParameters)
 #endif
     }
     else
-      vTaskDelay(5000);
+      vTaskDelay(5000 / portTICK_PERIOD_MS);
   }
 }
 
@@ -698,7 +707,7 @@ void gyroscope_data(void *pvParameters)
       }
     }
     else
-      vTaskDelay(5000);
+      vTaskDelay(5000 / portTICK_PERIOD_MS);
       
   }
 }
@@ -722,12 +731,12 @@ void telnet_server(void *pvParameters)
       xEventGroupSetBits(scales_flags, WIFI_FLAG );
       break;
     }
-    vTaskDelay(50);
+    vTaskDelay(50 / portTICK_PERIOD_MS);
   }
   if (i == 0) 
   {
     Serial.println("Network connection failed!\nRestarting ESP32!");
-    vTaskDelay(50);
+    vTaskDelay(50 / portTICK_PERIOD_MS);
     //ESP.restart();
   }
   
@@ -772,11 +781,11 @@ void telnet_server(void *pvParameters)
         
       }
       xSemaphoreGive(mutex_wait);
-      vTaskDelay(500);
+      vTaskDelay(500 / portTICK_PERIOD_MS);
       xEventGroupClearBits(scales_flags, WIFI_DATA );
     }
     else
-      vTaskDelay(5000);
+      vTaskDelay(5000 / portTICK_PERIOD_MS);
   }
 
 }
@@ -807,7 +816,7 @@ void setup ( void )
  
 void loop ( void )  
 {
-  vTaskDelay(50);
+  vTaskDelay(50 / portTICK_PERIOD_MS);
 }
 
 

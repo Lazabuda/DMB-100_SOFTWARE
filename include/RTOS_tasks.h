@@ -1,6 +1,6 @@
 #pragma once
 
-#define SERIAL_NUMBER 0001
+#define SERIAL_NUMBER 1   // decimal. NOTE: do not write as 0001 — a leading zero is an octal literal (0008/0009 won't compile, 0010 == 8)
 
 //***************************************************************//
 //*---------------------------DEFINES----------------------------//
@@ -105,3 +105,5 @@ void second_page();
 void median_calc();
 void append_data_to_log();
 void write_log_header(fs::FS &fs, const char * path);
+void readFile(fs::FS &fs, const char * path);
+bool appendFile(fs::FS &fs, const char * path);
