@@ -9,8 +9,8 @@ extern double final_weight;
 extern double current_weight_disp;
 extern double coefficient;
 extern char barcode_data[BARCODE_DATA_SIZE];
-
-extern EventGroupHandle_t scales_flags;
+// scales_flags, date_time_mutex, readings_mutex and the get/set_readings
+// accessors are declared in RTOS_tasks.h (included above).
 
 extern U8G2_ST7565_ERC12864_1_4W_SW_SPI u8g2;
 //SD class
@@ -88,7 +88,18 @@ bool appendFile(fs::FS &fs, const char * path)
     Serial.println("Failed to open file for appending");
     return false;
   }
-  myFile.print(date_time);
+  // Snapshot date_time under its mutex so we don't log a half-updated string.
+  char date_time_snapshot[50];
+  if (xSemaphoreTake(date_time_mutex, portMAX_DELAY) == pdTRUE)
+  {
+    strncpy(date_time_snapshot, date_time, sizeof(date_time_snapshot) - 1);
+    date_time_snapshot[sizeof(date_time_snapshot) - 1] = '\0';
+    xSemaphoreGive(date_time_mutex);
+  }
+  double r1, r2;
+  get_readings(&r1, &r2); // consistent, lock-protected copy of the load-cell values
+
+  myFile.print(date_time_snapshot);
   myFile.print(",");
   myFile.print(final_weight);
   myFile.print(",");
@@ -98,9 +109,9 @@ bool appendFile(fs::FS &fs, const char * path)
   myFile.print(",");
   myFile.print(coefficient);
   myFile.print(",");
-  myFile.print(reading1);
+  myFile.print(r1);
   myFile.print(",");
-  myFile.print(reading2);
+  myFile.print(r2);
   myFile.println();
   bool ok = (myFile.getWriteError() == 0); // detect write errors (e.g. card pulled mid-write)
   myFile.close();

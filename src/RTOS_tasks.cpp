@@ -24,7 +24,55 @@ SemaphoreHandle_t btnSemaphore;
 volatile SemaphoreHandle_t mutex_wait;
 
 // Events (FLAGS)
-EventGroupHandle_t scales_flags; // external linkage: also referenced from func.cpp
+EventGroupHandle_t scales_flags; // external linkage: also used by func.cpp
+
+//*-------------------------------------------------------------*//
+//*----------STACK MONITORING (diagnostic, optional)------------*//
+//*-------------------------------------------------------------*//
+// STACK_MONITOR is defined in RTOS_tasks.h. When enabled, a low-priority task
+// periodically prints each task's minimum free stack ("high-water mark") over
+// Serial. Use this to size stacks from real data, then compile it out again.
+
+#ifdef STACK_MONITOR
+TaskHandle_t h_task_button   = NULL;
+TaskHandle_t h_show_display  = NULL;
+TaskHandle_t h_getweight     = NULL;
+TaskHandle_t h_get_final     = NULL;
+TaskHandle_t h_get_time      = NULL;
+TaskHandle_t h_current_wt    = NULL;
+TaskHandle_t h_barcode       = NULL;
+TaskHandle_t h_gyro          = NULL;
+TaskHandle_t h_telnet        = NULL;
+
+// Print words of free stack still remaining at each task's worst point.
+// 1 word = 4 bytes on ESP32. A value near 0 means that task nearly overflowed.
+static void print_hwm(const char *name, TaskHandle_t h)
+{
+  if (h != NULL)
+    Serial.printf("  %-16s free stack: %5u words (%5u bytes)\n",
+                  name, uxTaskGetStackHighWaterMark(h),
+                  uxTaskGetStackHighWaterMark(h) * 4);
+}
+
+void stack_monitor(void *pvParameters)
+{
+  while (1)
+  {
+    Serial.println("---- stack high-water marks (min free ever) ----");
+    print_hwm("buttons",        h_task_button);
+    print_hwm("show_display",   h_show_display);
+    print_hwm("getweight",      h_getweight);
+    print_hwm("get_final",      h_get_final);
+    print_hwm("get_time",       h_get_time);
+    print_hwm("current_weight", h_current_wt);
+    print_hwm("barcode",        h_barcode);
+    print_hwm("gyro",           h_gyro);
+    print_hwm("telnet",         h_telnet);
+    Serial.printf("  free heap: %u bytes\n", (unsigned)ESP.getFreeHeap());
+    vTaskDelay(10000 / portTICK_PERIOD_MS); // report every 10 s
+  }
+}
+#endif
 
 
 
@@ -57,6 +105,34 @@ double current_weight_disp;
 double coefficient;
 double mas[CALC_ARRAY_SIZE];
 double average = 0;
+
+// --- Guarded shared state -------------------------------------------------
+// reading1/reading2 are written by getweight() and read by several tasks.
+// These accessors serialize access so a reader can't catch a half-updated
+// pair. date_time_mutex does the same for the date_time[] string.
+SemaphoreHandle_t readings_mutex; // created in setup()
+SemaphoreHandle_t date_time_mutex; // created in setup()
+
+void set_readings(double r1, double r2)
+{
+  if (xSemaphoreTake(readings_mutex, portMAX_DELAY) == pdTRUE)
+  {
+    reading1 = r1;
+    reading2 = r2;
+    xSemaphoreGive(readings_mutex);
+  }
+}
+
+void get_readings(double *r1, double *r2)
+{
+  if (xSemaphoreTake(readings_mutex, portMAX_DELAY) == pdTRUE)
+  {
+    *r1 = reading1;
+    *r2 = reading2;
+    xSemaphoreGive(readings_mutex);
+  }
+}
+
 
 //*-------------------REAL TIME CLOCK---------------------------*//
 // DEFINE VARIABLES FOR REAL TIME CLOCK
@@ -190,15 +266,15 @@ void task_button(void *pvParameters) // create button RTOS task
 
 void show_display(void *pvParameters) // create display menu task
 {
-  scales_flags = xEventGroupCreate();
+  // scales_flags is now created in setup() before any task runs.
   xEventGroupClearBits(scales_flags, WEIGHTING | SD_CARD_ERROR | READING1_OOR_ERROR | BARDODE_DATA_FLAG | FINAL_WEIGHT | \
   WIFI_FLAG | SERVICE_MODE | WIFI_DATA | RTC_ERROR | EMPTY_SCALE );
   Serial.begin(115200);
   u8g2. begin ( ) ;
   u8g2. setContrast  (10) ;
   u8g2. enableUTF8Print ( ) ;
-  // Guard SD init + header write with mutex_wait: getweight() shares the SPI
-  // bus (HX711) and may already be running, so serialize this startup access.
+  // Guard SD init + header write: getweight() shares the SPI bus and may
+  // already be running, so serialize this startup access under mutex_wait.
   if (xSemaphoreTake(mutex_wait, portMAX_DELAY) == pdTRUE)
   {
     if(!SD.begin())
@@ -210,8 +286,8 @@ void show_display(void *pvParameters) // create display menu task
     {
       write_log_header(SD, "/log.csv");
     }
+    xSemaphoreGive(mutex_wait);
   }
-  xSemaphoreGive(mutex_wait);
   int i = 0;
   while (true)
   {
@@ -242,7 +318,7 @@ void show_display(void *pvParameters) // create display menu task
       Serial.println(reading2);
       Serial.print("Coefficient value - ");
       Serial.println(coefficient, 4);
-      if (coefficient > 0.85 && coefficient < 0.75)
+      if (coefficient < 0.75 || coefficient > 0.85) // outside expected band -> needs recalibration
         xEventGroupSetBits(scales_flags, CALIBRATION_FLAG );
       reading1print = reading1;
       reading2print = reading2;
@@ -506,9 +582,10 @@ void getweight(void *pvParameters)
     if (xSemaphoreTake(mutex_wait, portMAX_DELAY) == pdTRUE)
     {
       double current_weight;
-      reading1 = scale1.get_units(3);
-      reading2 = scale2.get_units(3);
-      current_weight = (reading2*COMPENSATION_WEIGHT*coefficient)/reading1;
+      double r1 = scale1.get_units(3);
+      double r2 = scale2.get_units(3);
+      set_readings(r1, r2);
+      current_weight = (r1 != 0.0) ? (r2*COMPENSATION_WEIGHT*coefficient)/r1 : 0.0; // guard div-by-zero
 #ifdef SERIAL_FOR_DEBUG      
       Serial.print("Calculated value                 ");
       Serial.println(current_weight);
@@ -519,7 +596,11 @@ void getweight(void *pvParameters)
         Serial.print("Value was sent to queue         ");
         Serial.println(current_weight);
 #endif
-        xEventGroupSetBits(scales_flags, QUEUE_ERROR);
+        xEventGroupClearBits(scales_flags, QUEUE_ERROR); // success
+      }
+      else
+      {
+        xEventGroupSetBits(scales_flags, QUEUE_ERROR); // send failed
       }
     }
     xSemaphoreGive(mutex_wait);
@@ -555,6 +636,7 @@ void get_final_weight(void *pvParameters)
 
 void median_calc()
 {
+  int count = 0; // how many samples we actually collected (loop may break early)
   for (int i = 0; i < CALC_ARRAY_SIZE; i++)
   {
     double temp_weight;
@@ -565,17 +647,53 @@ void median_calc()
       Serial.print("     Value received to queue:         ");
       Serial.println(temp_weight);
 #endif
-      xEventGroupSetBits(scales_flags, QUEUE_ERROR);
+      xEventGroupClearBits(scales_flags, QUEUE_ERROR); // success
+    }
+    else
+    {
+      xEventGroupSetBits(scales_flags, QUEUE_ERROR); // receive failed
     }
     mas[i] = temp_weight;
+    count++;
     if ((xEventGroupGetBits(scales_flags) & FINAL_WEIGHT) == FINAL_WEIGHT) //If FINAL_WEIGHT flag is ON stop the cycle
       break;
     vTaskDelay(20 / portTICK_PERIOD_MS);
   }
-  qsort(mas, CALC_ARRAY_SIZE, sizeof(double), cmpfunc);
-  final_weight = mas[CALC_ARRAY_SIZE/2];
-  Serial.println(final_weight);
 
+  if (count <= 0)
+  {
+    // Nothing collected (should not happen, but stay defined).
+    return;
+  }
+
+  // Sort only the samples we actually collected, not the whole array — the
+  // tail of mas[] may hold zeros/stale values if the loop broke early.
+  qsort(mas, count, sizeof(double), cmpfunc);
+
+  // Trimmed mean: discard TRIM_PERCENT of samples from each end (killing the
+  // motion-spike outliers a median would reject), then average the middle,
+  // which recovers precision a lone median throws away.
+  int trim = (count * TRIM_PERCENT) / 100;
+  if (2 * trim >= count) trim = 0; // too few samples to trim — use them all
+
+  if (count < 3)
+  {
+    // 1-2 samples: nothing meaningful to trim; take the middle (median-style).
+    final_weight = mas[count / 2];
+  }
+  else
+  {
+    double sum = 0;
+    int n = 0;
+    for (int i = trim; i < count - trim; i++)
+    {
+      sum += mas[i];
+      n++;
+    }
+    final_weight = (n > 0) ? (sum / n) : mas[count / 2];
+  }
+
+  Serial.println(final_weight);
 }
 
 void show_current_weight(void *pvParameters)
@@ -614,17 +732,21 @@ void get_time(void *pvParameters)
   while (1)
   {
     DateTime now = rtc.now();
-    if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) != SERVICE_MODE)
+    if (xSemaphoreTake(date_time_mutex, portMAX_DELAY) == pdTRUE)
     {
-      if ((now.year() < 2030) && (now.hour() < 24))
-        sprintf(date_time, "%02d/%02d/%04d        %02d:%02d:%02d", now.day(), now.month(), now.year(), now.hour(), \
-        now.minute(), now.second());
-    }
-    if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) == SERVICE_MODE)
-    {
-      if ((now.year() < 2030) && (now.hour() < 24))
-        sprintf(date_time, "%02d/%02d/%04d-%02d:%02d:%02d", now.day(), now.month(), now.year(), now.hour(), \
-        now.minute(), now.second());
+      if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) != SERVICE_MODE)
+      {
+        if ((now.year() < 2030) && (now.hour() < 24))
+          sprintf(date_time, "%02d/%02d/%04d        %02d:%02d:%02d", now.day(), now.month(), now.year(), now.hour(), \
+          now.minute(), now.second());
+      }
+      else
+      {
+        if ((now.year() < 2030) && (now.hour() < 24))
+          sprintf(date_time, "%02d/%02d/%04d-%02d:%02d:%02d", now.day(), now.month(), now.year(), now.hour(), \
+          now.minute(), now.second());
+      }
+      xSemaphoreGive(date_time_mutex);
     }
     vTaskDelay(300 / portTICK_PERIOD_MS);
   }
@@ -635,14 +757,34 @@ void get_time(void *pvParameters)
 //*-----------------------BARCODE TASK--------------------------*//
 //*-------------------------------------------------------------*//
 
+// Serial2 is shared by the barcode scanner (57600) and the gyroscope (115200)
+// at different baud rates. Only one task uses it at a time (gated by
+// SERVICE_MODE), but this helper makes that ownership explicit and safe:
+// it re-begins the UART only when the requested baud actually changes, under
+// mutex_wait so a switch can't happen mid-transfer.
+static uint32_t serial2_current_baud = 0;
+static void serial2_claim(uint32_t baud)
+{
+  if (xSemaphoreTake(mutex_wait, portMAX_DELAY) == pdTRUE)
+  {
+    if (serial2_current_baud != baud)
+    {
+      Serial2.begin(baud, SERIAL_8N1, RXD2, TXD2);
+      serial2_current_baud = baud;
+    }
+    xSemaphoreGive(mutex_wait);
+  }
+}
+
 void barcode_scanner(void *pvParameters)
 {
-  Serial2.begin(57600, SERIAL_8N1, RXD2, TXD2);
+  serial2_claim(57600);
   int data_symbol;
   while (1)
   {
     if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) != SERVICE_MODE)
     {
+      serial2_claim(57600); // ensure UART is at barcode baud while in normal mode
       if (Serial2.available()) 
       {
         data_symbol = 0;
@@ -672,12 +814,13 @@ void barcode_scanner(void *pvParameters)
 
 void gyroscope_data(void *pvParameters)
 {
-  Serial2.begin(115200, SERIAL_8N1, RXD2, TXD2);
+  serial2_claim(115200);
   int data_symbol;
   while (1)
   {
     if ((xEventGroupGetBits(scales_flags) & SERVICE_MODE) == SERVICE_MODE)
     {
+      serial2_claim(115200); // ensure UART is at gyro baud while in service mode
       if (gyro_data[0] == 0)
       {
         if (xSemaphoreTake(mutex_wait, portMAX_DELAY) == pdTRUE)
@@ -799,19 +942,34 @@ void telnet_server(void *pvParameters)
 void setup ( void )  
 { 
   mutex_wait = xSemaphoreCreateMutex();
+  readings_mutex = xSemaphoreCreateMutex();
+  date_time_mutex = xSemaphoreCreateMutex();
+  scales_flags = xEventGroupCreate(); // created before any task reads it
   reading_queue = xQueueCreate(1, sizeof(double));
 
+#ifdef STACK_MONITOR
+  xTaskCreate(task_button, "buttons", 4096, NULL, 3, &h_task_button);
+  xTaskCreate(show_display, "show_display", 8192, NULL, 2, &h_show_display);
+  xTaskCreate(getweight, "getweight", 2048, NULL, 7, &h_getweight);
+  xTaskCreate(get_final_weight, "get_final_weight", 2048, NULL, 7, &h_get_final);
+  xTaskCreate(get_time, "get_time", 2048, NULL, 2, &h_get_time);
+  xTaskCreate(show_current_weight, "current_weight", 2048, NULL, 3, &h_current_wt);
+  xTaskCreate(barcode_scanner, "barcode_scanner", 2048, NULL, 2, &h_barcode);
+  xTaskCreate(gyroscope_data, "gyroscope data", 4096, NULL, 2, &h_gyro);
+  xTaskCreatePinnedToCore(telnet_server, "telnet server", 8192, NULL, 3, &h_telnet, 1);
+  // Monitor runs at the lowest priority so it never steals time from real work.
+  xTaskCreate(stack_monitor, "stack_monitor", 2048, NULL, 1, NULL);
+#else
   xTaskCreate(task_button, "buttons", 4096, NULL, 3, NULL);
   xTaskCreate(show_display, "show_display", 8192, NULL, 2, NULL);
-  //xTaskCreate(getweight1, "getweight1", 2048, NULL, 2, NULL);
-  //xTaskCreate(getweight2, "getweight2", 2048, NULL, 2, NULL);
   xTaskCreate(getweight, "getweight", 2048, NULL, 7, NULL);
   xTaskCreate(get_final_weight, "get_final_weight", 2048, NULL, 7, NULL);
   xTaskCreate(get_time, "get_time", 2048, NULL, 2, NULL);
-  xTaskCreate(show_current_weight, "current_weight", 1024, NULL, 3, NULL);
+  xTaskCreate(show_current_weight, "current_weight", 2048, NULL, 3, NULL);
   xTaskCreate(barcode_scanner, "barcode_scanner", 2048, NULL, 2, NULL);
   xTaskCreate(gyroscope_data, "gyroscope data", 4096, NULL, 2, NULL);
   xTaskCreatePinnedToCore(telnet_server, "telnet server", 8192, NULL, 3, NULL, 1);
+#endif
 }
  
 void loop ( void )  
@@ -819,40 +977,4 @@ void loop ( void )
   vTaskDelay(50 / portTICK_PERIOD_MS);
 }
 
-
-//*-------------------------------------------------------------*//
-//*----------------------UNUSED, TO DELETE----------------------*//
-//*-------------------------------------------------------------*//
-
-
-
-void getweight1(void *pvParameters)
-{
-  scale1.begin(LOADCELL1_DOUT_PIN, LOADCELL1_SCK_PIN);
-  scale1.set_scale(1);
-  scale1.tare();
-
-  while (1)
-  {
-    reading1 = scale1.get_units(3);
-    Serial.print("Sent reading1                  -                  ");
-    Serial.println(reading1);
-    vTaskDelay(5 / portTICK_PERIOD_MS);
-  }
-}
-
-void getweight2(void *pvParameters)
-{
-  scale2.begin(LOADCELL2_DOUT_PIN, LOADCELL2_SCK_PIN);
-  scale2.set_scale(1);
-  scale2.tare();
-
-  while (1)
-  {
-    reading2 = scale2.get_units(3);
-    Serial.print("Sent reading2                  -                  ");
-    Serial.println(reading2);
-    vTaskDelay(5 / portTICK_PERIOD_MS);
-  }
-}
 
